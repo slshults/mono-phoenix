@@ -109,4 +109,59 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
       refute_received {:generate_summary, _, _, _, _}
     end
   end
+
+  describe "handle_event(\"submit_feedback\", ...)" do
+    defp shown_modal do
+      socket(%{
+        id: "summary-modal",
+        content_type: "Play Summary",
+        generation_params: %{play_title: "Henry IV ii"},
+        record_id: 842,
+        validation_message: nil,
+        sending_feedback: false,
+        feedback_success: false
+      })
+    end
+
+    test "drops a submit from a modal that was never shown, without sending" do
+      {:noreply, socket} =
+        SummaryModalComponent.handle_event(
+          "submit_feedback",
+          %{"feedback" => ["wrong"], "wrong_details" => "this is all wrong"},
+          socket(%{id: "summary-modal", content_type: "", record_id: nil, validation_message: nil, sending_feedback: false, feedback_success: false})
+        )
+
+      refute socket.assigns.sending_feedback
+      refute socket.assigns.feedback_success
+      assert socket.assigns.validation_message == nil
+    end
+
+    test "asks for an option when none is ticked" do
+      {:noreply, socket} = SummaryModalComponent.handle_event("submit_feedback", %{}, shown_modal())
+
+      assert socket.assigns.validation_message =~ "tick at least one option"
+      refute socket.assigns.sending_feedback
+      refute socket.assigns.feedback_success
+    end
+
+    test "treats values the form doesn't render as no option" do
+      {:noreply, socket} =
+        SummaryModalComponent.handle_event("submit_feedback", %{"feedback" => ["", "bogus"]}, shown_modal())
+
+      assert socket.assigns.validation_message =~ "tick at least one option"
+      refute socket.assigns.feedback_success
+    end
+
+    test "still asks how it's wrong when \"wrong\" is ticked with under three words" do
+      {:noreply, socket} =
+        SummaryModalComponent.handle_event(
+          "submit_feedback",
+          %{"feedback" => ["wrong"], "wrong_details" => "bad"},
+          shown_modal()
+        )
+
+      assert socket.assigns.validation_message =~ "how it's wrong"
+      refute socket.assigns.feedback_success
+    end
+  end
 end

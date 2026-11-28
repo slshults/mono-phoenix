@@ -600,13 +600,30 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     {:noreply, socket}
   end
 
+  # A submit from a modal that was never opened (content_type still "") has
+  # nothing to give feedback on. It comes from a stale or scripted push, not a
+  # reader, so drop it without sending the email.
   @impl true
-  def handle_event("submit_feedback", params, socket) do
-    feedback_items = Map.get(params, "feedback", [])
-    wrong_details = Map.get(params, "wrong_details", "")
+  def handle_event("submit_feedback", _params, %{assigns: %{content_type: content_type}} = socket)
+      when content_type not in ["Play Summary", "Scene Summary", "Paraphrasing"] do
+    require Logger
+    Logger.warning("Ignored submit_feedback from a modal with no content (content_type=#{inspect(content_type)})")
+    {:noreply, socket}
+  end
 
-    # Validate required details fields (at least 3 words)
+  def handle_event("submit_feedback", params, socket) do
+    feedback_items = known_feedback_items(Map.get(params, "feedback"))
+    wrong_details = case Map.get(params, "wrong_details") do
+      details when is_binary(details) -> details
+      _ -> ""
+    end
+
+    # Enforced here, not only in the browser: the email goes out from this
+    # handler, so anything the server accepts reaches the inbox.
     validation_error = cond do
+      feedback_items == [] ->
+        "Please tick at least one option before sending."
+
       "wrong" in feedback_items && word_count(wrong_details) < 3 ->
         ~s(Please tell me how it's wrong if you want it fixed. See also<br>FAQ: <a href="https://www.shakespeare-monologues.org/faq#Q1" target="_blank">Why is the text of a monologue on this site a little different from the copy I have?</a>)
 
@@ -770,6 +787,15 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
         %{}
     end
   end
+
+  @feedback_options ~w(like_it dont_understand wrong dont_like why_talking button_pusher)
+
+  # Only the checkbox values the form renders count as a selection, so a
+  # crafted payload can't send an email with junk or no real option.
+  defp known_feedback_items(items) when is_list(items),
+    do: items |> Enum.filter(&(&1 in @feedback_options)) |> Enum.uniq()
+
+  defp known_feedback_items(_), do: []
 
   defp word_count(text) when is_binary(text) do
     text |> String.trim() |> String.split(~r/\s+/, trim: true) |> length()
