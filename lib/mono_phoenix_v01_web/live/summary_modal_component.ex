@@ -167,14 +167,18 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                             I just like to push buttons to see what they do
                           </label>
                         </div>
-                        <div class="feedback-details-field" data-for="wrong" style="display: none;">
+                        <%!-- Shown once any option is ticked. The FeedbackForm hook keeps
+                             Send disabled and the hint current until the form is complete;
+                             submit_feedback enforces the same rules on the server. --%>
+                        <div class="feedback-details-field" style="display: none;">
                           <textarea
-                            name="wrong_details"
-                            placeholder={"How, specifically, is it wrong?\nWhich publisher are you comparing to?"}
+                            name="details"
+                            placeholder={"Please tell me a little more.\nIf it's an error, which publisher are you comparing to?"}
                             rows="2"
                             maxlength="250"
                           ></textarea>
                         </div>
+                        <p class="feedback-hint" aria-live="polite"></p>
                       </div>
                       <div class="feedback-form-buttons">
                         <button
@@ -335,6 +339,17 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
           font-size: 12px;
           resize: vertical;
           box-sizing: border-box;
+        }
+
+        .feedback-hint {
+          margin: 0 0 8px;
+          font-size: 12px;
+          font-style: italic;
+          opacity: 0.75;
+        }
+
+        .feedback-hint:empty {
+          display: none;
         }
 
         .feedback-validation-overlay {
@@ -600,26 +615,46 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     {:noreply, socket}
   end
 
+  # A submit is only about something when the modal is showing generated
+  # content with its summaries row. Anything else (a modal never opened, one
+  # still loading or showing an error) comes from a stale or scripted push, not
+  # a reader looking at the form, so drop it without sending the email.
   @impl true
   def handle_event("submit_feedback", params, socket) do
-    feedback_items = Map.get(params, "feedback", [])
-    wrong_details = Map.get(params, "wrong_details", "")
+    if showing_content?(socket.assigns) do
+      validate_and_send_feedback(params, socket)
+    else
+      require Logger
 
-    # Validate required details fields (at least 3 words)
-    validation_error = cond do
-      "wrong" in feedback_items && word_count(wrong_details) < 3 ->
-        ~s(Please tell me how it's wrong if you want it fixed. See also<br>FAQ: <a href="https://www.shakespeare-monologues.org/faq#Q1" target="_blank">Why is the text of a monologue on this site a little different from the copy I have?</a>)
+      Logger.warning(
+        "Ignored submit_feedback with no content to give feedback on " <>
+          "(content_type=#{inspect(socket.assigns[:content_type])}, record_id=#{inspect(socket.assigns[:record_id])})"
+      )
 
-      true ->
-        nil
+      {:noreply, socket}
     end
+  end
 
-    if validation_error do
+  @impl true
+  def handle_event("dismiss_validation", _params, socket) do
+    {:noreply, assign(socket, validation_message: nil)}
+  end
+
+  defp validate_and_send_feedback(params, socket) do
+    feedback_items = known_feedback_items(Map.get(params, "feedback"))
+
+    details =
+      case Map.get(params, "details") do
+        details when is_binary(details) -> details |> String.trim() |> String.slice(0, 250)
+        _ -> ""
+      end
+
+    if validation_error = feedback_error(feedback_items, details) do
       {:noreply, assign(socket, validation_message: validation_error)}
     else
       socket = assign(socket, sending_feedback: true)
 
-      case send_feedback_email(socket.assigns, feedback_items, wrong_details) do
+      case send_feedback_email(socket.assigns, feedback_items, details) do
         {:ok, _result} ->
           {:noreply, assign(socket, feedback_success: true, feedback_completed: true, show_feedback: false, sending_feedback: false)}
 
@@ -635,11 +670,6 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
   end
 
   @impl true
-  def handle_event("dismiss_validation", _params, socket) do
-    {:noreply, assign(socket, validation_message: nil)}
-  end
-
-  @impl true
   def update(%{action: "show_play_summary", play_title: play_title}, socket) do
     socket = assign(socket,
       show: true,
@@ -649,6 +679,9 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       error: nil,
       generation_params: %{play_title: play_title},
       canceled: false,
+      # Cleared so feedback sent before the new content arrives can't be
+      # filed against the previous summary's record.
+      record_id: nil,
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
@@ -668,6 +701,9 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       error: nil,
       generation_params: %{play_title: play_title, location: location},
       canceled: false,
+      # Cleared so feedback sent before the new content arrives can't be
+      # filed against the previous summary's record.
+      record_id: nil,
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
@@ -695,6 +731,9 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
         play_title: Map.get(assigns, :play_title)
       },
       canceled: false,
+      # Cleared so feedback sent before the new content arrives can't be
+      # filed against the previous summary's record.
+      record_id: nil,
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
@@ -771,8 +810,41 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     end
   end
 
+  defp showing_content?(assigns) do
+    assigns[:content_type] in ["Play Summary", "Scene Summary", "Paraphrasing"] and
+      not is_nil(assigns[:record_id]) and assigns[:loading] == false and is_nil(assigns[:error])
+  end
+
+  # The FeedbackForm hook applies the same rules in the browser. They're
+  # enforced here too because the email goes out from submit_feedback, so
+  # anything the server accepts reaches the inbox. Messages render via raw/1,
+  # so keep them static.
+  defp feedback_error([], _details), do: "Please tick at least one option before sending."
+
+  defp feedback_error(feedback_items, details) do
+    cond do
+      word_count(details) >= 3 ->
+        nil
+
+      "wrong" in feedback_items ->
+        ~s(Please tell me how it's wrong if you want it fixed. See also<br>FAQ: <a href="https://www.shakespeare-monologues.org/faq#Q1" target="_blank">Why is the text of a monologue on this site a little different from the copy I have?</a>)
+
+      true ->
+        "Please tell me a little more, in at least three words. If something is wrong, I need to know what, so I can tell whether it needs fixing."
+    end
+  end
+
+  @feedback_options ~w(like_it dont_understand wrong dont_like why_talking button_pusher)
+
+  # Only the checkbox values the form renders count as a selection, so a
+  # crafted payload can't send an email with junk or no real option.
+  defp known_feedback_items(items) when is_list(items),
+    do: items |> Enum.filter(&(&1 in @feedback_options)) |> Enum.uniq()
+
+  defp known_feedback_items(_), do: []
+
   defp word_count(text) when is_binary(text) do
-    text |> String.trim() |> String.split(~r/\s+/, trim: true) |> length()
+    text |> String.trim() |> String.split(~r/[\s\x{FEFF}]+/u, trim: true) |> length()
   end
   defp word_count(_), do: 0
 
@@ -784,7 +856,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     )
   end
 
-  defp send_feedback_email(assigns, feedback_items, wrong_details) do
+  defp send_feedback_email(assigns, feedback_items, details) do
     require Logger
 
     # Build monologue details and play link based on content type
@@ -820,19 +892,19 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
         Logger.info("Converted monologue_id: #{inspect(actual_monologue_id)}")
 
         # Fetch monologue details from database
-        details = if actual_monologue_id && actual_monologue_id != "Unknown" do
+        monologue = if actual_monologue_id && actual_monologue_id != "Unknown" do
           fetch_monologue_details(actual_monologue_id)
         else
           Logger.info("Monologue ID is invalid or 'Unknown', skipping database query")
           %{}
         end
 
-        Logger.info("Fetched details: #{inspect(details)}")
+        Logger.info("Fetched details: #{inspect(monologue)}")
 
-        location = Map.get(details, :location, "Unknown")
-        character = Map.get(details, :character, "Unknown")
-        first_line = Map.get(details, :firstline, "Unknown")
-        id = Map.get(details, :play_id)
+        location = Map.get(monologue, :location, "Unknown")
+        character = Map.get(monologue, :character, "Unknown")
+        first_line = Map.get(monologue, :firstline, "Unknown")
+        id = Map.get(monologue, :play_id)
 
         Logger.info("Final values - Character: #{character}, Location: #{location}, First Line: #{first_line}")
 
@@ -866,7 +938,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
     Feedback Options Selected: #{feedback_text}
 
-    #{if wrong_details != "", do: "Additional Details: #{wrong_details}", else: ""}#{delete_cmd}
+    Details: #{details}#{delete_cmd}
 
     ---
     This feedback was submitted via the shakespeare-monologues.org feedback form.

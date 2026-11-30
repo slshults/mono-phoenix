@@ -291,10 +291,32 @@ Hooks.FeedbackForm = {
   },
 
   resetFields() {
+    // form.reset() fires no input events, so re-sync the gate by hand.
     this.el.querySelector('form')?.reset();
-    this.el.querySelectorAll('.feedback-details-field').forEach(div => {
-      div.style.display = 'none';
-    });
+    this.syncFeedbackGate();
+  },
+
+  // Send stays disabled until at least one option is ticked and the reader
+  // has written at least three words; submit_feedback enforces
+  // the same rules on the server. Re-run from updated() as well, because the
+  // Send button sits outside the phx-update="ignore" fields and every
+  // LiveView patch resets its disabled attribute to the server's value.
+  syncFeedbackGate() {
+    const ticked = this.el.querySelectorAll('input[name="feedback[]"]:checked').length;
+    const details = this.el.querySelector('.feedback-details-field');
+    const text = details?.querySelector('textarea')?.value.trim() || '';
+    const words = text ? text.split(/\s+/).length : 0;
+
+    if (details) details.style.display = ticked ? 'block' : 'none';
+
+    const hint = ticked === 0
+      ? 'Tick at least one option.'
+      : (words < 3 ? 'Please tell me a little more, in at least three words.' : '');
+
+    const hintEl = this.el.querySelector('.feedback-hint');
+    if (hintEl) hintEl.textContent = hint;
+    const send = this.el.querySelector('.feedback-send-btn[type="submit"]');
+    if (send) send.disabled = hint !== '';
   },
 
   // One listener per element: keyed by element, not event type, so a second
@@ -326,24 +348,18 @@ Hooks.FeedbackForm = {
       this.trackPostHogFeedback(options, 'submitted');
     });
 
-    // Handle checkboxes that have associated details fields
-    const toggles = ['wrong'];
-    toggles.forEach(value => {
-      this.listenOnce(this.el.querySelector(`input[value="${value}"]`), 'change', (e) => {
-        // Looked up per change: this listener outlives re-renders, so a
-        // reference taken at bind time could point at a replaced element.
-        const detailsDiv = this.el.querySelector(`.feedback-details-field[data-for="${value}"]`);
-        if (!detailsDiv) return;
-        if (e.target.checked) {
-          detailsDiv.style.display = 'block';
-          detailsDiv.querySelector('textarea')?.focus();
-        } else {
-          detailsDiv.style.display = 'none';
-          const textarea = detailsDiv.querySelector('textarea');
-          if (textarea) textarea.value = '';
-        }
-      });
+    // One listener on the fields container covers every checkbox and the
+    // textarea: `input` bubbles from both, and listenOnce allows only one
+    // listener per element, so the checkboxes can't take their own.
+    this.listenOnce(this.el.querySelector('[id$="-feedback-fields"]'), 'input', (e) => {
+      const details = this.el.querySelector('.feedback-details-field');
+      const wasHidden = details?.style.display === 'none';
+      this.syncFeedbackGate();
+      if (e.target.type === 'checkbox' && e.target.checked && wasHidden) {
+        details.querySelector('textarea')?.focus();
+      }
     });
+    this.syncFeedbackGate();
 
     // "I don't like AI" — track and jump to FAQ#Q8 immediately, no Send required
     this.listenOnce(this.el.querySelector('input[value="dont_like"]'), 'change', (e) => {
