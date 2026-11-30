@@ -2,11 +2,10 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
   # Calls the component's callbacks directly with a bare socket. The failure
   # path can't be driven through a LiveView here without making real Anthropic
   # calls, and these callbacks are where the error UI and Retry live. The data
-  # case is for submit_feedback, whose email builder looks the play up.
+  # case is for submit_feedback, whose ticket builder looks the play up.
   use MonoPhoenixV01.MonologuesDataCase, async: true
 
   import ExUnit.CaptureLog
-  import Swoosh.TestAssertions
 
   alias MonoPhoenixV01Web.SummaryModalComponent
 
@@ -115,8 +114,33 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
   end
 
   describe "handle_event(\"submit_feedback\", ...)" do
+    # FeedbackTickets runs on Tesla.Mock in tests (see test_helper.exs). The
+    # request goes out from start_async's task, which finds this test's mock
+    # (and its DB sandbox) through $callers, so each request arrives here as
+    # a message. The task's result message isn't routed back; the
+    # handle_async clauses are tested on their own below.
+    setup do
+      test = self()
+
+      Tesla.Mock.mock(fn env ->
+        send(test, {:ticket_request, env})
+        %Tesla.Env{status: 200, body: %{}}
+      end)
+
+      :ok
+    end
+
+    defp assert_ticket_filed do
+      assert_receive {:ticket_request, env}
+      Jason.decode!(env.body)
+    end
+
+    # Waits briefly, since a wrongly started task would post asynchronously.
+    defp refute_ticket_filed, do: refute_receive({:ticket_request, _}, 100)
+
+    # Connected (transport_pid set), so start_async really runs its task.
     defp shown_modal(overrides \\ %{}) do
-      socket(
+      %{socket(
         Map.merge(
           %{
             id: "summary-modal",
@@ -134,6 +158,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
           overrides
         )
       )
+      | transport_pid: self()}
     end
 
     defp submit(params, socket) do
@@ -143,39 +168,95 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
 
     @complete %{"feedback" => ["dont_understand"], "details" => "the second paragraph contradicts itself"}
 
-    test "sends the email when an option is ticked and the problem is described" do
+    test "files a ticket when an option is ticked and the problem is described" do
       socket = submit(@complete, shown_modal())
 
-      assert socket.assigns.feedback_success
+      assert socket.assigns.sending_feedback
       assert socket.assigns.validation_message == nil
 
-      assert_email_sent(fn email ->
-        assert email.subject == "AI Content Feedback: Play Summary"
-        assert email.text_body =~ "Record ID: 842"
-        assert email.text_body =~ "Feedback Options Selected: dont_understand"
-        assert email.text_body =~ "Details: the second paragraph contradicts itself"
-      end)
+      %{"message" => message, "traits" => traits} = assert_ticket_filed()
+      assert message =~ ~r/\AVisitor's note: "the second paragraph contradicts itself"\n/
+      assert message =~ "AI content feedback: Play Summary"
+      assert message =~ "Options ticked: dont_understand"
+      assert message =~ "Record ID: 842"
+      refute message =~ "DELETE"
+
+      assert traits == %{
+               # FeedbackTickets marks tickets from outside prod.
+               "name" => "[test] AI feedback: Play Summary",
+               "feedback_source" => "ai_content_feedback",
+               "content_type" => "Play Summary",
+               "record_id" => "842",
+               "feedback_options" => "dont_understand",
+               "play_title" => "Henry IV ii"
+             }
+    end
+
+    test "flattens the visitor's note and escapes its markdown" do
+      details = "see [this](https://evil.example)\n\n---\n`DELETE` # now"
+      submit(%{"feedback" => ["wrong"], "details" => details}, shown_modal())
+
+      %{"message" => message} = assert_ticket_filed()
+      [first | _] = String.split(message, "\n")
+
+      assert first ==
+               ~S|Visitor's note: "see \[this\]\(https://evil.example\) --- \`DELETE\` \# now"|
+    end
+
+    test "a filed ticket thanks the reader and closes the form" do
+      {:noreply, socket} =
+        SummaryModalComponent.handle_async(:file_feedback, {:ok, :ok}, shown_modal(%{sending_feedback: true}))
+
+      assert socket.assigns.feedback_success
+      assert socket.assigns.feedback_completed
+      refute socket.assigns.sending_feedback
+      refute socket.assigns.show_feedback
+    end
+
+    test "a failed or crashed ticket keeps the form open with a message" do
+      for result <- [{:ok, {:error, {:http_status, 503}}}, {:exit, :boom}] do
+        log =
+          capture_log(fn ->
+            {:noreply, socket} =
+              SummaryModalComponent.handle_async(:file_feedback, result, shown_modal(%{sending_feedback: true}))
+
+            refute socket.assigns.feedback_success
+            refute socket.assigns.sending_feedback
+            assert socket.assigns.validation_message =~ "could not be sent"
+          end)
+
+        if match?({:exit, _}, result), do: assert(log =~ "crashed")
+      end
+    end
+
+    test "drops a repeat submit once a ticket is filed or while one is being filed" do
+      for overrides <- [%{feedback_completed: true}, %{sending_feedback: true}] do
+        log = capture_log(fn -> submit(@complete, shown_modal(overrides)) end)
+        assert log =~ "Ignored submit_feedback", "#{inspect(overrides)} should be dropped"
+      end
+
+      refute_ticket_filed()
     end
 
     test "drops a submit from a modal that was never shown" do
       log =
         capture_log(fn ->
           socket = submit(@complete, shown_modal(%{content_type: "", record_id: nil}))
-          refute socket.assigns.feedback_success
+          refute socket.assigns.sending_feedback
           assert socket.assigns.validation_message == nil
         end)
 
       assert log =~ "Ignored submit_feedback"
-      assert_no_email_sent()
+      refute_ticket_filed()
     end
 
     test "drops a submit while content is loading or failed, even with an old record id" do
       for overrides <- [%{loading: true}, %{error: "Sorry"}, %{record_id: nil}] do
-        log = capture_log(fn -> refute submit(@complete, shown_modal(overrides)).assigns.feedback_success end)
+        log = capture_log(fn -> refute submit(@complete, shown_modal(overrides)).assigns.sending_feedback end)
         assert log =~ "Ignored submit_feedback", "#{inspect(overrides)} should be dropped"
       end
 
-      assert_no_email_sent()
+      refute_ticket_filed()
     end
 
     test "sends paraphrase feedback with the monologue's details from the DB" do
@@ -185,28 +266,35 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
         monologue_fixture(%{play_id: play.id, character: "Iago", location: "1.3", first_line: "Thus do I ever"})
 
       modal = shown_modal(%{content_type: "Paraphrasing", generation_params: %{monologue_id: mono.id}})
-      assert submit(@complete, modal).assigns.feedback_success
+      assert submit(@complete, modal).assigns.sending_feedback
 
-      assert_email_sent(fn email ->
-        assert email.text_body =~ ~s(Character: Iago, Location: 1.3, First Line: "Thus do I ever")
-        assert email.text_body =~ "/play/#{play.id}"
-        assert email.text_body =~ "Details: the second paragraph contradicts itself"
-      end)
+      %{"message" => message, "traits" => traits} = assert_ticket_filed()
+      assert message =~ ~s(Character: Iago, Location: 1.3, First Line: "Thus do I ever")
+      assert message =~ "View page: https://shakespeare-monologues.org/play/#{play.id}"
+
+      assert %{
+               "monologue_id" => mono_id,
+               "character" => "Iago",
+               "location" => "1.3",
+               "first_line" => "Thus do I ever",
+               "play_url" => "https://shakespeare-monologues.org/play/" <> _
+             } = traits
+
+      assert mono_id == to_string(mono.id)
     end
 
     test "counts words split by Unicode whitespace the way the browser does" do
-      assert submit(%{"feedback" => ["like_it"], "details" => "one\u00A0two\uFEFFthree"}, shown_modal()).assigns.feedback_success
-      assert_email_sent()
+      assert submit(%{"feedback" => ["like_it"], "details" => "one\u00A0two\uFEFFthree"}, shown_modal()).assigns.sending_feedback
+      assert_ticket_filed()
     end
 
     test "caps details at the textarea's 250 characters" do
       long = String.duplicate("word ", 100)
-      assert submit(%{"feedback" => ["wrong"], "details" => long}, shown_modal()).assigns.feedback_success
+      assert submit(%{"feedback" => ["wrong"], "details" => long}, shown_modal()).assigns.sending_feedback
 
-      assert_email_sent(fn email ->
-        [_, sent] = Regex.run(~r/Details: (.*)/, email.text_body)
-        assert String.length(sent) == 250
-      end)
+      %{"message" => message} = assert_ticket_filed()
+      [_, sent] = Regex.run(~r/\AVisitor's note: "(.*)"\n/, message)
+      assert String.length(sent) == 250
     end
 
     test "opening new content clears the previous record id" do
@@ -220,15 +308,15 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
       socket = submit(%{"details" => "this is all wrong"}, shown_modal())
 
       assert socket.assigns.validation_message =~ "tick at least one option"
-      refute socket.assigns.feedback_success
-      assert_no_email_sent()
+      refute socket.assigns.sending_feedback
+      refute_ticket_filed()
     end
 
     test "treats values the form doesn't render as no option" do
       socket = submit(%{"feedback" => ["", "bogus"], "details" => "this is all wrong"}, shown_modal())
 
       assert socket.assigns.validation_message =~ "tick at least one option"
-      assert_no_email_sent()
+      refute_ticket_filed()
     end
 
     test "keeps the FAQ pointer when \"wrong\" is ticked with under three words" do
@@ -236,7 +324,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
 
       assert socket.assigns.validation_message =~ "how it's wrong"
       assert socket.assigns.validation_message =~ "faq#Q1"
-      assert_no_email_sent()
+      refute_ticket_filed()
     end
 
     test "requires a description for every option, not just \"wrong\"" do
@@ -250,10 +338,10 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
         assert socket.assigns.validation_message =~ "at least three words",
                "#{option} with #{inspect(details)} should be rejected"
 
-        refute socket.assigns.feedback_success
+        refute socket.assigns.sending_feedback
       end
 
-      assert_no_email_sent()
+      refute_ticket_filed()
     end
   end
 end

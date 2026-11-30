@@ -21,3 +21,6 @@ Mox.defmock(MonoPhoenixV01.BillingMock,
 # is per-process, so async tests can mock their own responses. A test that
 # calls the service without a mock fails instead of making a paid call.
 Application.put_env(:tesla, MonoPhoenixV01.AnthropicService, adapter: Tesla.Mock)
+
+# Same for PostHog Conversations, so no test files a real support ticket.
+Application.put_env(:tesla, MonoPhoenixV01.FeedbackTickets, adapter: Tesla.Mock)

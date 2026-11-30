@@ -185,6 +185,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                           type="submit"
                           class="feedback-send-btn"
                           disabled={@sending_feedback}
+                          data-sending={@sending_feedback}
                         >
                           <%= if @sending_feedback do %>
                             Sending...
@@ -616,12 +617,14 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
   end
 
   # A submit is only about something when the modal is showing generated
-  # content with its summaries row. Anything else (a modal never opened, one
-  # still loading or showing an error) comes from a stale or scripted push, not
-  # a reader looking at the form, so drop it without sending the email.
+  # content with its summaries row, and only once per showing. Anything else
+  # (a modal never opened, one still loading or showing an error, a repeat
+  # after the first ticket was filed or while it's being filed) comes from a
+  # stale or scripted push, not a reader looking at the form, so drop it
+  # without filing a ticket.
   @impl true
   def handle_event("submit_feedback", params, socket) do
-    if showing_content?(socket.assigns) do
+    if accepting_feedback?(socket.assigns) do
       validate_and_send_feedback(params, socket)
     else
       require Logger
@@ -652,21 +655,37 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     if validation_error = feedback_error(feedback_items, details) do
       {:noreply, assign(socket, validation_message: validation_error)}
     else
-      socket = assign(socket, sending_feedback: true)
+      # In a task, not this process: the component runs in its host
+      # LiveView's process, and the HTTP client's socket messages must not
+      # reach a host that has no handle_info for them. It also lets
+      # "Sending..." render while the request is out.
+      %{content_type: content_type, generation_params: generation_params, record_id: record_id} = socket.assigns
+      context = %{content_type: content_type, generation_params: generation_params, record_id: record_id}
 
-      case send_feedback_email(socket.assigns, feedback_items, details) do
-        {:ok, _result} ->
-          {:noreply, assign(socket, feedback_success: true, feedback_completed: true, show_feedback: false, sending_feedback: false)}
-
-        {:error, reason} ->
-          require Logger
-          Logger.error("Failed to send feedback email: #{inspect(reason)}")
-          {:noreply, assign(socket,
-            sending_feedback: false,
-            validation_message: "Sorry, your feedback could not be sent. Please try again later."
-          )}
-      end
+      {:noreply,
+       socket
+       |> assign(sending_feedback: true)
+       |> start_async(:file_feedback, fn -> file_feedback_ticket(context, feedback_items, details) end)}
     end
+  end
+
+  @impl true
+  def handle_async(:file_feedback, {:ok, :ok}, socket) do
+    {:noreply, assign(socket, feedback_success: true, feedback_completed: true, show_feedback: false, sending_feedback: false)}
+  end
+
+  # FeedbackTickets has already logged an {:error, _} result.
+  def handle_async(:file_feedback, result, socket) do
+    with {:exit, reason} <- result do
+      require Logger
+      Logger.error("Filing feedback ticket crashed: #{inspect(reason)}")
+    end
+
+    {:noreply,
+     assign(socket,
+       sending_feedback: false,
+       validation_message: "Sorry, your feedback could not be sent. Please try again later."
+     )}
   end
 
   @impl true
@@ -810,14 +829,15 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     end
   end
 
-  defp showing_content?(assigns) do
+  defp accepting_feedback?(assigns) do
     assigns[:content_type] in ["Play Summary", "Scene Summary", "Paraphrasing"] and
-      not is_nil(assigns[:record_id]) and assigns[:loading] == false and is_nil(assigns[:error])
+      not is_nil(assigns[:record_id]) and assigns[:loading] == false and is_nil(assigns[:error]) and
+      assigns[:feedback_completed] != true and assigns[:sending_feedback] != true
   end
 
   # The FeedbackForm hook applies the same rules in the browser. They're
-  # enforced here too because the email goes out from submit_feedback, so
-  # anything the server accepts reaches the inbox. Messages render via raw/1,
+  # enforced here too because the ticket is filed from submit_feedback, so
+  # anything the server accepts reaches the support inbox. Messages render via raw/1,
   # so keep them static.
   defp feedback_error([], _details), do: "Please tick at least one option before sending."
 
@@ -837,7 +857,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
   @feedback_options ~w(like_it dont_understand wrong dont_like why_talking button_pusher)
 
   # Only the checkbox values the form renders count as a selection, so a
-  # crafted payload can't send an email with junk or no real option.
+  # crafted payload can't file a ticket with junk or no real option.
   defp known_feedback_items(items) when is_list(items),
     do: items |> Enum.filter(&(&1 in @feedback_options)) |> Enum.uniq()
 
@@ -848,6 +868,14 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
   end
   defp word_count(_), do: 0
 
+  # Flattens visitor-supplied (or visitor-influenced) text onto one line and
+  # escapes markdown, so it can't add links, code blocks or fake sections.
+  defp markdown_text(text) do
+    text
+    |> String.replace(~r/[\s\x{FEFF}]+/u, " ")
+    |> String.replace(~r/[\\`*_\[\](){}#<>~|!]/, "\\\\\\0")
+  end
+
   defp fetch_play_id_by_title(play_title) do
     import Ecto.Query
 
@@ -856,21 +884,23 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     )
   end
 
-  defp send_feedback_email(assigns, feedback_items, details) do
+  # Files the feedback as a PostHog Conversations ticket. Everything Steven
+  # needs to act on it goes in the message; the traits are for filtering.
+  defp file_feedback_ticket(assigns, feedback_items, details) do
     require Logger
 
     # Build monologue details and play link based on content type
-    {monologue_details, play_id} = case assigns.content_type do
+    {monologue_details, play_id, context} = case assigns.content_type do
       "Play Summary" ->
         play_title = Map.get(assigns.generation_params, :play_title, "Unknown")
         id = fetch_play_id_by_title(play_title)
-        {"Play: #{play_title}", id}
+        {"Play: #{play_title}", id, %{play_title: play_title}}
 
       "Scene Summary" ->
         play_title = Map.get(assigns.generation_params, :play_title, "Unknown")
         location = Map.get(assigns.generation_params, :location, "Unknown")
         id = fetch_play_id_by_title(play_title)
-        {"Play: #{play_title}, Act/Scene: #{location}", id}
+        {"Play: #{play_title}, Act/Scene: #{location}", id, %{play_title: play_title, location: location}}
 
       "Paraphrasing" ->
         monologue_id = Map.get(assigns.generation_params, :monologue_id, "Unknown")
@@ -908,49 +938,49 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
         Logger.info("Final values - Character: #{character}, Location: #{location}, First Line: #{first_line}")
 
-        {"Character: #{character}, Location: #{location}, First Line: \"#{first_line}\"", id}
+        {"Character: #{character}, Location: #{location}, First Line: \"#{first_line}\"", id,
+         %{monologue_id: actual_monologue_id, character: character, location: location, first_line: first_line}}
 
       _ ->
-        {"Unknown content type", nil}
+        {"Unknown content type", nil, %{}}
     end
 
-    play_link = if play_id do
-      "\n    View page: https://shakespeare-monologues.org/play/#{play_id}"
-    else
-      ""
-    end
+    play_url = if play_id, do: "https://shakespeare-monologues.org/play/#{play_id}"
+    play_link = if play_url, do: "\nView page: #{play_url}", else: ""
 
     record_id = assigns.record_id
-    delete_cmd = if record_id do
-      "\n    To delete and regenerate:\n    Ecto.Adapters.SQL.query!(MonoPhoenixV01.Repo, \"DELETE FROM summaries WHERE id = $1\", [#{record_id}])"
-    else
-      ""
-    end
 
     feedback_text = Enum.join(feedback_items, ", ")
 
-    email_body = """
-    Feedback received for AI-generated content on Shakespeare Monologues site.
+    # The visitor's note leads, so it's what the ticket list previews.
+    # PostHog renders ticket messages as markdown with links on, and anyone
+    # holding the public widget token can file a ticket that looks like this
+    # one, so nothing here is a command to paste: delete by record id with
+    # the runbook in CLAUDE.md.
+    message = """
+    Visitor's note: "#{markdown_text(details)}"
 
-    Content Type: #{assigns.content_type}
-    Record ID: #{record_id || "N/A"}
-    #{monologue_details}#{play_link}
-
-    Feedback Options Selected: #{feedback_text}
-
-    Details: #{details}#{delete_cmd}
-
-    ---
-    This feedback was submitted via the shakespeare-monologues.org feedback form.
+    AI content feedback: #{assigns.content_type}
+    Options ticked: #{feedback_text}
+    Record ID: #{record_id}
+    #{markdown_text(monologue_details)}#{play_link}
     """
 
-    email_struct = Swoosh.Email.new()
-    |> Swoosh.Email.to("shakesmonos@shults.org")
-    |> Swoosh.Email.from({"ShakesMonos AI Feedback", "shakesmonos@shults.org"})
-    |> Swoosh.Email.subject("AI Content Feedback: #{assigns.content_type}")
-    |> Swoosh.Email.text_body(email_body)
+    traits =
+      context
+      |> Map.merge(%{
+        # Shown as the ticket's requester, so these stand out from real chats.
+        name: "AI feedback: #{assigns.content_type}",
+        feedback_source: "ai_content_feedback",
+        content_type: assigns.content_type,
+        record_id: record_id,
+        feedback_options: feedback_text,
+        play_url: play_url
+      })
+      |> Map.reject(fn {_key, value} -> is_nil(value) end)
+      |> Map.new(fn {key, value} -> {key, to_string(value)} end)
 
-    MonoPhoenixV01.Mailer.deliver(email_struct)
+    MonoPhoenixV01.FeedbackTickets.create(message, traits)
   end
 
 

@@ -316,7 +316,8 @@ Hooks.FeedbackForm = {
     const hintEl = this.el.querySelector('.feedback-hint');
     if (hintEl) hintEl.textContent = hint;
     const send = this.el.querySelector('.feedback-send-btn[type="submit"]');
-    if (send) send.disabled = hint !== '';
+    // data-sending is the server's "Sending..." state, which must win.
+    if (send) send.disabled = hint !== '' || send.hasAttribute('data-sending');
   },
 
   // One listener per element: keyed by element, not event type, so a second
