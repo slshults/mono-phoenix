@@ -669,7 +669,12 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     end
   end
 
+  # Opening other content resets sending_feedback while the task keeps
+  # running, so a late result belongs to content the modal no longer shows.
   @impl true
+  def handle_async(:file_feedback, _result, %{assigns: %{sending_feedback: false}} = socket),
+    do: {:noreply, socket}
+
   def handle_async(:file_feedback, {:ok, :ok}, socket) do
     {:noreply, assign(socket, feedback_success: true, feedback_completed: true, show_feedback: false, sending_feedback: false)}
   end
@@ -870,10 +875,11 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
   # Flattens visitor-supplied (or visitor-influenced) text onto one line and
   # escapes markdown, so it can't add links, code blocks or fake sections.
+  # `&` too: an entity such as &#10; would otherwise render as a line break.
   defp markdown_text(text) do
     text
     |> String.replace(~r/[\s\x{FEFF}]+/u, " ")
-    |> String.replace(~r/[\\`*_\[\](){}#<>~|!]/, "\\\\\\0")
+    |> String.replace(~r/[\\`*_\[\](){}#<>~|!&]/, "\\\\\\0")
   end
 
   defp fetch_play_id_by_title(play_title) do

@@ -124,6 +124,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
 
       Tesla.Mock.mock(fn env ->
         send(test, {:ticket_request, env})
+        send(test, {:ticket_requested_from, self()})
         %Tesla.Env{status: 200, body: %{}}
       end)
 
@@ -173,6 +174,9 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
 
       assert socket.assigns.sending_feedback
       assert socket.assigns.validation_message == nil
+      # Off the LiveView's process, so the HTTP client's messages can't reach it.
+      assert_receive {:ticket_requested_from, pid}
+      refute pid == self()
 
       %{"message" => message, "traits" => traits} = assert_ticket_filed()
       assert message =~ ~r/\AVisitor's note: "the second paragraph contradicts itself"\n/
@@ -193,14 +197,14 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
     end
 
     test "flattens the visitor's note and escapes its markdown" do
-      details = "see [this](https://evil.example)\n\n---\n`DELETE` # now"
+      details = "see [this](https://evil.example)\n\n---\n`DELETE` # now&#10;&amp;"
       submit(%{"feedback" => ["wrong"], "details" => details}, shown_modal())
 
       %{"message" => message} = assert_ticket_filed()
       [first | _] = String.split(message, "\n")
 
       assert first ==
-               ~S|Visitor's note: "see \[this\]\(https://evil.example\) --- \`DELETE\` \# now"|
+               ~S|Visitor's note: "see \[this\]\(https://evil.example\) --- \`DELETE\` \# now\&\#10;\&amp;"|
     end
 
     test "a filed ticket thanks the reader and closes the form" do
@@ -211,6 +215,21 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
       assert socket.assigns.feedback_completed
       refute socket.assigns.sending_feedback
       refute socket.assigns.show_feedback
+    end
+
+    test "a late result is ignored once the modal has moved on to other content" do
+      {:ok, socket} =
+        SummaryModalComponent.update(
+          %{action: "show_play_summary", play_title: "Othello"},
+          shown_modal(%{sending_feedback: true})
+        )
+
+      for result <- [{:ok, :ok}, {:ok, {:error, :timeout}}] do
+        {:noreply, after_result} = SummaryModalComponent.handle_async(:file_feedback, result, socket)
+        refute after_result.assigns.feedback_success
+        refute after_result.assigns[:feedback_completed]
+        assert after_result.assigns.validation_message == nil
+      end
     end
 
     test "a failed or crashed ticket keeps the form open with a message" do
