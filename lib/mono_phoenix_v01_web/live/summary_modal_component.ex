@@ -97,6 +97,8 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                             Thanks for letting us know, and just in case, check out
                             <a href="/faq#Q1" target="_blank" rel="noopener">this FAQ response</a>,
                             which may explain some of the differences you're seeing.
+                            (It's also possible that the "Note:" above applies, in which case
+                            I'll have a newer model try that again.)
                           <% else %>
                             Thanks!
                           <% end %>
@@ -660,20 +662,29 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       # reach a host that has no handle_info for them. It also lets
       # "Sending..." render while the request is out.
       %{content_type: content_type, generation_params: generation_params, record_id: record_id} = socket.assigns
-      context = %{content_type: content_type, generation_params: generation_params, record_id: record_id}
+
+      # user_id comes from the host (its session or current_scope), never the client.
+      context = %{
+        content_type: content_type,
+        generation_params: generation_params,
+        record_id: record_id,
+        user_id: socket.assigns[:user_id]
+      }
 
       {:noreply,
        socket
        |> assign(sending_feedback: true, feedback_wrong: "wrong" in feedback_items)
-       |> start_async(:file_feedback, fn -> file_feedback_ticket(context, feedback_items, details) end)}
+       |> start_async(:file_feedback, fn -> file_feedback_safely(context, feedback_items, details) end)}
     end
   end
 
   # Opening other content resets sending_feedback while the task keeps
   # running, so a late result belongs to content the modal no longer shows.
   @impl true
-  def handle_async(:file_feedback, _result, %{assigns: %{sending_feedback: false}} = socket),
-    do: {:noreply, socket}
+  def handle_async(:file_feedback, result, %{assigns: %{sending_feedback: false}} = socket) do
+    log_crash(result)
+    {:noreply, socket}
+  end
 
   def handle_async(:file_feedback, {:ok, :ok}, socket) do
     {:noreply, assign(socket, feedback_success: true, feedback_completed: true, show_feedback: false, sending_feedback: false)}
@@ -681,10 +692,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
   # FeedbackTickets has already logged an {:error, _} result.
   def handle_async(:file_feedback, result, socket) do
-    with {:exit, reason} <- result do
-      require Logger
-      Logger.error("Filing feedback ticket crashed: #{inspect(reason)}")
-    end
+    log_crash(result)
 
     {:noreply,
      assign(socket,
@@ -692,6 +700,47 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
        validation_message: "Sorry, your feedback could not be sent. Please try again later."
      )}
   end
+
+  # Only the exception's name: its message or stacktrace can carry the
+  # function's arguments, which here include the note and the patron email.
+  # The task catches everything itself, because a task that crashes also
+  # logs its own report, arguments and all. crash_label/1 is the backstop.
+  defp file_feedback_safely(context, feedback_items, details) do
+    file_feedback_ticket(context, feedback_items, details)
+  rescue
+    error -> crashed(inspect(error.__struct__) <> crash_site(__STACKTRACE__))
+  catch
+    kind, _reason -> crashed(inspect(kind) <> crash_site(__STACKTRACE__))
+  end
+
+  # Logged here, in the task: LiveView drops a superseded task's result
+  # before handle_async/3 sees it, so a crash logged there could vanish.
+  defp crashed(label) do
+    require Logger
+    Logger.error("Filing feedback ticket crashed: #{label}")
+    {:error, {:crashed, label}}
+  end
+
+  # Where it crashed, never the frame's arguments.
+  defp crash_site([{mod, fun, arity_or_args, location} | _]) do
+    arity = if is_list(arity_or_args), do: length(arity_or_args), else: arity_or_args
+    " at #{inspect(mod)}.#{fun}/#{arity}:#{Keyword.get(location, :line, "?")}"
+  end
+
+  defp crash_site(_stacktrace), do: ""
+
+  # The backstop for a task that died without file_feedback_safely/3 catching
+  # it (it catches everything it can, so this should stay rare).
+  defp log_crash({:exit, reason}) do
+    require Logger
+    Logger.error("Filing feedback ticket crashed: #{crash_label(reason)}")
+  end
+
+  defp log_crash(_result), do: :ok
+
+  defp crash_label({exception, _stacktrace}) when is_exception(exception), do: inspect(exception.__struct__)
+  defp crash_label(reason) when is_atom(reason), do: inspect(reason)
+  defp crash_label(_reason), do: "exit"
 
   @impl true
   def update(%{action: "show_play_summary", play_title: play_title}, socket) do
@@ -834,6 +883,58 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     end
   end
 
+  # Shown only to staff in the ticket. The person link uses the PostHog
+  # person UUID rather than the email, so the email stays out of URLs.
+  defp patron_lines(user_id) when is_integer(user_id) do
+    case patron_email(user_id) do
+      nil ->
+        ""
+
+      email ->
+        "\nPatron: #{markdown_text(email)} (user id #{user_id})\n" <> person_link(email)
+    end
+  end
+
+  defp patron_lines(_user_id), do: ""
+
+  # Optional detail: an unreachable accounts DB mustn't lose the ticket.
+  # DBConnection raises for most failures but exits when the pool itself is
+  # gone. Only the error's name is logged; its message could hold the email.
+  defp patron_email(user_id) do
+    case MonoPhoenixV01.Accounts.Repo.get(MonoPhoenixV01.Accounts.User, user_id) do
+      %{email: email} when is_binary(email) -> email
+      _ -> nil
+    end
+  rescue
+    error -> patron_lookup_failed(user_id, inspect(error.__struct__))
+  catch
+    :exit, _reason -> patron_lookup_failed(user_id, "exit")
+  end
+
+  # As optional as the email: a failed lookup leaves the link out.
+  defp person_link(email) do
+    case MonoPhoenixV01.FeedbackTickets.person_uuid(email) do
+      nil -> ""
+      uuid -> "PostHog person: https://us.posthog.com/project/55178/persons/#{uuid}#activeTab=profile\n"
+    end
+  rescue
+    error -> person_lookup_crashed(inspect(error.__struct__))
+  catch
+    kind, _reason -> person_lookup_crashed(inspect(kind))
+  end
+
+  defp person_lookup_crashed(label) do
+    require Logger
+    Logger.error("Feedback ticket: person lookup crashed: #{label}")
+    ""
+  end
+
+  defp patron_lookup_failed(user_id, label) do
+    require Logger
+    Logger.error("Feedback ticket: couldn't look up patron #{user_id}: #{label}")
+    nil
+  end
+
   defp accepting_feedback?(assigns) do
     assigns[:content_type] in ["Play Summary", "Scene Summary", "Paraphrasing"] and
       not is_nil(assigns[:record_id]) and assigns[:loading] == false and is_nil(assigns[:error]) and
@@ -869,8 +970,12 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
   # Flattens visitor-supplied (or visitor-influenced) text onto one line and
   # escapes markdown, so it can't add links, code blocks or fake sections.
   # `&` too: an entity such as &#10; would otherwise render as a line break.
+  # Bidi controls and marks go too, so the note can't visually reorder itself. Bare
+  # URLs still autolink (PostHog's remark-gfm links them after escapes are
+  # resolved), but only as themselves, as in any support-widget message.
   defp markdown_text(text) do
     text
+    |> String.replace(~r/[\x{202A}-\x{202E}\x{2066}-\x{2069}\x{200B}\x{200E}\x{200F}\x{061C}]/u, "")
     |> String.replace(~r/[\s\x{FEFF}]+/u, " ")
     |> String.replace(~r/[\\`*_\[\](){}#<>~|!&]/, "\\\\\\0")
   end
@@ -953,18 +1058,18 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
     # The visitor's note leads, or the ticked options when there's no note,
     # so the ticket list previews the most useful line.
-    # PostHog renders ticket messages as markdown with links on, and anyone
-    # holding the public widget token can file a ticket that looks like this
-    # one, so nothing here is a command to paste: delete by record id with
-    # the runbook in CLAUDE.md.
+    # PostHog renders ticket messages as markdown with links on, so
+    # visitor-influenced text goes through markdown_text/1.
     note = if details == "", do: "", else: ~s(Visitor's note: "#{markdown_text(details)}"\n\n)
 
-    message = note <> """
-    Options ticked: #{feedback_text}
-    AI content feedback: #{assigns.content_type}
-    Record ID: #{record_id}
-    #{markdown_text(monologue_details)}#{play_link}
-    """
+    message =
+      note <>
+        """
+        Options ticked: #{feedback_text}
+        AI content feedback: #{assigns.content_type}
+        Record ID: #{record_id}
+        #{markdown_text(monologue_details)}#{play_link}
+        """ <> patron_lines(assigns[:user_id])
 
     traits =
       context

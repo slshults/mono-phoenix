@@ -304,7 +304,7 @@ defmodule MonoPhoenixV01Web.SearchByPlayLive do
       
       <.live_component 
         module={MonoPhoenixV01Web.SummaryModalComponent} 
-        id="search-summary-modal" 
+        id="search-summary-modal" user_id={@user_id} 
       />
     """
   end

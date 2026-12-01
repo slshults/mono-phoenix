@@ -10,7 +10,10 @@
     <%= live_render(
       @socket,
       MonoPhoenixV01Web.SearchmenBarLive,
-      id: "searchmenbar"
+      id: "searchmenbar",
+      session: %{
+        "user_id" => MonoPhoenixV01Web.LiveFavoritesHelpers.user_id_from_scope(@current_scope)
+      }
     ) %>
   </div>
   <!-- Exeunt The Search Box -->
@@ -112,5 +115,6 @@
   </div>
 </div>
 
-<.live_component module={MonoPhoenixV01Web.SummaryModalComponent} id="summary-modal" />
+<.live_component module={MonoPhoenixV01Web.SummaryModalComponent} id="summary-modal"
+  user_id={MonoPhoenixV01Web.LiveFavoritesHelpers.user_id_from_scope(@current_scope)} />
 

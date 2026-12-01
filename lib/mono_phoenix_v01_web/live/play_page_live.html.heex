@@ -142,7 +142,8 @@ scroll up to read from the top of the scene."
 
 <.live_component 
   module={MonoPhoenixV01Web.SummaryModalComponent} 
-  id="summary-modal" 
+  id="summary-modal"
+  user_id={MonoPhoenixV01Web.LiveFavoritesHelpers.user_id_from_scope(@current_scope)} 
 />
 
 <script>

@@ -123,10 +123,14 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
     setup do
       test = self()
 
-      Tesla.Mock.mock(fn env ->
-        send(test, {:ticket_request, env})
-        send(test, {:ticket_requested_from, self()})
-        %Tesla.Env{status: 200, body: %{}}
+      Tesla.Mock.mock(fn
+        %{method: :get} ->
+          %Tesla.Env{status: 200, body: %{"results" => []}}
+
+        env ->
+          send(test, {:ticket_request, env})
+          send(test, {:ticket_requested_from, self()})
+          %Tesla.Env{status: 200, body: %{}}
       end)
 
       :ok
@@ -198,14 +202,14 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
     end
 
     test "flattens the visitor's note and escapes its markdown" do
-      details = "see [this](https://evil.example)\n\n---\n`DELETE` # now&#10;&amp;"
+      details = "see [this](https://evil.example)\n\n---\n`DELETE` # now&#10;&amp; www.x.y\u202Eok"
       submit(%{"feedback" => ["wrong"], "details" => details}, shown_modal())
 
       %{"message" => message} = assert_ticket_filed()
       [first | _] = String.split(message, "\n")
 
       assert first ==
-               ~S|Visitor's note: "see \[this\]\(https://evil.example\) --- \`DELETE\` \# now\&\#10;\&amp;"|
+               ~S|Visitor's note: "see \[this\]\(https://evil.example\) --- \`DELETE\` \# now\&\#10;\&amp; www.x.yok"|
     end
 
     test "a filed ticket thanks the reader and closes the form" do
@@ -234,7 +238,11 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
     end
 
     test "a failed or crashed ticket keeps the form open with a message" do
-      for result <- [{:ok, {:error, {:http_status, 503}}}, {:exit, :boom}] do
+      for result <- [
+            {:ok, {:error, {:http_status, 503}}},
+            {:ok, {:error, {:crashed, "RuntimeError at Some.fun/1:3"}}},
+            {:exit, :boom}
+          ] do
         log =
           capture_log(fn ->
             {:noreply, socket} =
@@ -245,8 +253,21 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
             assert socket.assigns.validation_message =~ "could not be sent"
           end)
 
-        if match?({:exit, _}, result), do: assert(log =~ "crashed")
+        # A caught crash was already logged in the task; only an exit logs here.
+        if match?({:exit, _}, result), do: assert(log =~ "crashed"), else: refute(log =~ "crashed")
       end
+    end
+
+    test "a crash logs only the exception's name, not its arguments" do
+      error = %FunctionClauseError{module: __MODULE__, function: :f, arity: 1, args: ["the visitor's note"]}
+
+      log =
+        capture_log(fn ->
+          SummaryModalComponent.handle_async(:file_feedback, {:exit, {error, []}}, shown_modal(%{sending_feedback: true}))
+        end)
+
+      assert log =~ "crashed: FunctionClauseError"
+      refute log =~ "the visitor's note"
     end
 
     test "drops a repeat submit once a ticket is filed or while one is being filed" do
@@ -364,6 +385,86 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
         assert %{"message" => "Options ticked: " <> _, "traits" => %{"feedback_options" => ^option}} =
                  assert_ticket_filed()
       end
+    end
+
+    test "never puts a command in the ticket, even for \"wrong\"" do
+      submit(%{"feedback" => ["wrong"], "details" => "the dates are off"}, shown_modal())
+
+      %{"message" => message} = assert_ticket_filed()
+      refute message =~ "DELETE"
+      refute message =~ "```"
+    end
+
+    test "still files the ticket when the patron can't be looked up" do
+      # The accounts repo has no sandbox owner here, so Repo.get raises.
+      # The lookup runs in the task, so wait for the ticket inside the capture.
+      {message, log} =
+        with_log(fn ->
+          submit(@complete, shown_modal(%{user_id: 1}))
+          assert_ticket_filed()["message"]
+        end)
+
+      refute message =~ "Patron"
+      assert log =~ "couldn't look up patron 1: DBConnection.OwnershipError"
+    end
+
+    test "a crash while filing is caught in the task, so nothing logs the note" do
+      test = self()
+
+      Tesla.Mock.mock(fn _env ->
+        send(test, {:task, self()})
+        raise "boom with the visitor's secret note"
+      end)
+
+      log =
+        capture_log(fn ->
+          submit(%{"feedback" => ["like_it"], "details" => "the visitor's secret note"}, shown_modal())
+          assert_receive {:task, task}
+          ref = Process.monitor(task)
+          # :noproc when the task finished before the monitor; both mean no crash.
+          assert_receive {:DOWN, ^ref, :process, ^task, reason} when reason in [:normal, :noproc]
+        end)
+
+      refute log =~ "secret note"
+      assert log =~ ~r/crashed: RuntimeError at .+\/\d+:\d+/
+
+      assert_receive {:phoenix, :async_result, {:start, {_ref, _cid, :file_feedback, {:ok, {:error, {:crashed, label}}}}}}
+      assert label =~ ~r/\ARuntimeError at .+\/\d+:\d+\z/
+      refute label =~ "secret note"
+    end
+
+    test "a crash still logs after the reader has moved on" do
+      log =
+        capture_log(fn ->
+          SummaryModalComponent.handle_async(:file_feedback, {:exit, :boom}, shown_modal(%{sending_feedback: false}))
+        end)
+
+      assert log =~ "crashed: :boom"
+    end
+
+    test "leaves the patron out when nobody is logged in" do
+      submit(@complete, shown_modal())
+
+      %{"message" => message} = assert_ticket_filed()
+      refute message =~ "Patron"
+    end
+
+    test "names a logged-in patron by email, from the host's user id" do
+      pid = Ecto.Adapters.SQL.Sandbox.start_owner!(MonoPhoenixV01.Accounts.Repo, shared: false)
+      on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
+      user = MonoPhoenixV01.AccountsFixtures.unconfirmed_user_fixture()
+
+      submit(@complete, shown_modal(%{user_id: user.id}))
+
+      %{"message" => message} = assert_ticket_filed()
+      email = user.email
+
+      # The whole tail, so the blank-line layout is pinned. The mock's persons
+      # lookup finds nobody, so there's no person link.
+      assert String.ends_with?(
+               message,
+               "Record ID: 842\nPlay: Henry IV ii\n\nPatron: #{email} (user id #{user.id})\n"
+             )
     end
 
     test "remembers that \"wrong\" was ticked, for the thanks" do

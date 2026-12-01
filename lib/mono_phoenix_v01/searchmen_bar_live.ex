@@ -3,8 +3,11 @@ defmodule MonoPhoenixV01Web.SearchmenBarLive do
   import MonoPhoenixV01Web.Components.SearchNoResults
 
   @impl true
-  def mount(_params, _session, socket) do
+  def mount(_params, session, socket) do
     {:ok, assign(socket, 
+      # From the parent page's live_render session; the summary modal puts
+      # the patron's details on feedback tickets.
+      user_id: session["user_id"],
       search_results: [],
       search_query: "",
       active_requests: MapSet.new(),
@@ -221,7 +224,7 @@ defmodule MonoPhoenixV01Web.SearchmenBarLive do
     ~H"""
       <%= render_search_form(assigns) %> <%!-- added --%>
       <%= render_searchmen_bar(assigns) %>
-      <.live_component module={MonoPhoenixV01Web.SummaryModalComponent} id="search-summary-modal" />
+      <.live_component module={MonoPhoenixV01Web.SummaryModalComponent} id="search-summary-modal" user_id={@user_id} />
     """
   end
 
