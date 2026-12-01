@@ -6,6 +6,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
   use MonoPhoenixV01.MonologuesDataCase, async: true
 
   import ExUnit.CaptureLog
+  import Phoenix.LiveViewTest, only: [render_component: 2]
 
   alias MonoPhoenixV01Web.SummaryModalComponent
 
@@ -154,6 +155,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
             sending_feedback: false,
             feedback_success: false,
             feedback_completed: false,
+            feedback_wrong: false,
             show_feedback: true
           },
           overrides
@@ -179,9 +181,8 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
       refute pid == self()
 
       %{"message" => message, "traits" => traits} = assert_ticket_filed()
-      assert message =~ ~r/\AVisitor's note: "the second paragraph contradicts itself"\n/
-      assert message =~ "AI content feedback: Play Summary"
-      assert message =~ "Options ticked: dont_understand"
+      assert message =~
+               ~r/\AVisitor's note: "the second paragraph contradicts itself"\n\nOptions ticked: dont_understand\nAI content feedback: Play Summary\n/
       assert message =~ "Record ID: 842"
       refute message =~ "DELETE"
 
@@ -338,29 +339,66 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
       refute_ticket_filed()
     end
 
-    test "keeps the FAQ pointer when \"wrong\" is ticked with under three words" do
-      socket = submit(%{"feedback" => ["wrong"], "details" => "bad"}, shown_modal())
-
-      assert socket.assigns.validation_message =~ "how it's wrong"
-      assert socket.assigns.validation_message =~ "faq#Q1"
-      refute_ticket_filed()
-    end
-
-    test "requires a description for every option, not just \"wrong\"" do
-      for option <- ~w(like_it dont_understand why_talking button_pusher),
-          details <- [nil, "", "   ", "two words"] do
-        params = %{"feedback" => [option]}
+    test "asks how it's wrong when \"wrong\" is ticked with under three words" do
+      for details <- [nil, "", "   ", "two words"] do
+        params = %{"feedback" => ["like_it", "wrong"]}
         params = if details, do: Map.put(params, "details", details), else: params
 
         socket = submit(params, shown_modal())
 
-        assert socket.assigns.validation_message =~ "at least three words",
-               "#{option} with #{inspect(details)} should be rejected"
+        assert socket.assigns.validation_message =~ "how it's wrong",
+               "wrong with #{inspect(details)} should be rejected"
 
         refute socket.assigns.sending_feedback
       end
 
       refute_ticket_filed()
+    end
+
+    test "files every other option without a description" do
+      for option <- ~w(like_it dont_understand dont_like why_talking button_pusher) do
+        socket = submit(%{"feedback" => [option]}, shown_modal())
+
+        assert socket.assigns.sending_feedback, "#{option} should be accepted"
+        refute socket.assigns.feedback_wrong
+        assert %{"message" => "Options ticked: " <> _, "traits" => %{"feedback_options" => ^option}} =
+                 assert_ticket_filed()
+      end
+    end
+
+    test "remembers that \"wrong\" was ticked, for the thanks" do
+      socket = submit(%{"feedback" => ["wrong"], "details" => "the dates are off"}, shown_modal())
+
+      assert socket.assigns.feedback_wrong
+      assert_ticket_filed()
+    end
+  end
+
+  describe "the thanks after a filed ticket" do
+    defp render_thanks(feedback_wrong) do
+      render_component(SummaryModalComponent,
+        id: "summary-modal",
+        show: true,
+        loading: false,
+        content: "A summary.",
+        content_type: "Play Summary",
+        record_id: 842,
+        feedback_success: true,
+        feedback_completed: true,
+        feedback_wrong: feedback_wrong
+      )
+    end
+
+    test "points a \"wrong\" report to FAQ#Q1" do
+      html = render_thanks(true)
+      assert html =~ "Thanks for letting us know"
+      assert html =~ ~s(href="/faq#Q1")
+    end
+
+    test "is a plain thanks for every other option" do
+      html = render_thanks(false)
+      assert html =~ "Thanks!"
+      refute html =~ "faq#Q1"
     end
   end
 end

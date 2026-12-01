@@ -91,7 +91,16 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                     </div>
                     <div class="feedback-section">
                       <%= if @feedback_success do %>
-                        <div class="feedback-thanks">Thanks!</div>
+                        <%!-- Stays until the modal closes or shows other content. --%>
+                        <div class="feedback-thanks">
+                          <%= if @feedback_wrong do %>
+                            Thanks for letting us know, and just in case, check out
+                            <a href="/faq#Q1" target="_blank" rel="noopener">this FAQ response</a>,
+                            which may explain some of the differences you're seeing.
+                          <% else %>
+                            Thanks!
+                          <% end %>
+                        </div>
                       <% else %>
                         <%!-- Show thumbs only if feedback not yet completed --%>
                         <%= unless @feedback_completed do %>
@@ -173,7 +182,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                         <div class="feedback-details-field" style="display: none;">
                           <textarea
                             name="details"
-                            placeholder={"Please tell me a little more.\nIf it's an error, which publisher are you comparing to?"}
+                            placeholder={"Anything to add?\nIf it's an error, please say what's wrong, and which publisher you're comparing to."}
                             rows="2"
                             maxlength="250"
                           ></textarea>
@@ -201,7 +210,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                 <%= if @validation_message do %>
                   <div class="feedback-validation-overlay">
                     <div class="feedback-validation-modal">
-                      <p><%= raw(@validation_message) %></p>
+                      <p><%= @validation_message %></p>
                       <button type="button" class="feedback-send-btn" phx-click="dismiss_validation" phx-target={@myself}>OK</button>
                     </div>
                   </div>
@@ -383,7 +392,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
           line-height: 1.4;
         }
 
-        .feedback-validation-modal a {
+        .feedback-thanks a {
           color: #4a6da7;
           text-decoration: underline;
         }
@@ -464,7 +473,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
           color: #ddd;
         }
 
-        body.dark-mode .feedback-validation-modal a {
+        body.dark-mode .feedback-thanks a {
           color: #7ab3e8;
         }
 
@@ -512,6 +521,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
+      feedback_wrong: false,
       validation_message: nil
     )}
   end
@@ -600,22 +610,6 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     {:noreply, socket}
   end
 
-  @impl true
-  def handle_event("reset_feedback_success", _params, socket) do
-    require Logger
-    Logger.info("Resetting feedback success - before: feedback_success=#{socket.assigns.feedback_success}, feedback_completed=#{socket.assigns.feedback_completed}")
-
-    # Only reset the "Thanks!" message, but explicitly keep feedback_completed true
-    # so the thumbs buttons don't reappear
-    socket = assign(socket,
-      feedback_success: false,
-      feedback_completed: socket.assigns.feedback_completed
-    )
-
-    Logger.info("After reset: feedback_success=#{socket.assigns.feedback_success}, feedback_completed=#{socket.assigns.feedback_completed}")
-    {:noreply, socket}
-  end
-
   # A submit is only about something when the modal is showing generated
   # content with its summaries row, and only once per showing. Anything else
   # (a modal never opened, one still loading or showing an error, a repeat
@@ -637,6 +631,12 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       {:noreply, socket}
     end
   end
+
+  # The JS before 2026-12 pushed this 3s after "Thanks!" to hide it. A tab
+  # opened before the deploy can still send it, and an unknown event would
+  # crash the host LiveView. Delete after a deploy cycle or two.
+  @impl true
+  def handle_event("reset_feedback_success", _params, socket), do: {:noreply, socket}
 
   @impl true
   def handle_event("dismiss_validation", _params, socket) do
@@ -664,7 +664,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
       {:noreply,
        socket
-       |> assign(sending_feedback: true)
+       |> assign(sending_feedback: true, feedback_wrong: "wrong" in feedback_items)
        |> start_async(:file_feedback, fn -> file_feedback_ticket(context, feedback_items, details) end)}
     end
   end
@@ -842,20 +842,13 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
   # The FeedbackForm hook applies the same rules in the browser. They're
   # enforced here too because the ticket is filed from submit_feedback, so
-  # anything the server accepts reaches the support inbox. Messages render via raw/1,
-  # so keep them static.
+  # anything the server accepts reaches the support inbox. Only "wrong" needs
+  # a description: without one there's no way to tell whether it needs fixing.
   defp feedback_error([], _details), do: "Please tick at least one option before sending."
 
   defp feedback_error(feedback_items, details) do
-    cond do
-      word_count(details) >= 3 ->
-        nil
-
-      "wrong" in feedback_items ->
-        ~s(Please tell me how it's wrong if you want it fixed. See also<br>FAQ: <a href="https://www.shakespeare-monologues.org/faq#Q1" target="_blank">Why is the text of a monologue on this site a little different from the copy I have?</a>)
-
-      true ->
-        "Please tell me a little more, in at least three words. If something is wrong, I need to know what, so I can tell whether it needs fixing."
+    if "wrong" in feedback_items and word_count(details) < 3 do
+      "Please tell me how it's wrong, in at least three words, so I can tell whether it needs fixing."
     end
   end
 
@@ -958,16 +951,17 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
 
     feedback_text = Enum.join(feedback_items, ", ")
 
-    # The visitor's note leads, so it's what the ticket list previews.
+    # The visitor's note leads, or the ticked options when there's no note,
+    # so the ticket list previews the most useful line.
     # PostHog renders ticket messages as markdown with links on, and anyone
     # holding the public widget token can file a ticket that looks like this
     # one, so nothing here is a command to paste: delete by record id with
     # the runbook in CLAUDE.md.
-    message = """
-    Visitor's note: "#{markdown_text(details)}"
+    note = if details == "", do: "", else: ~s(Visitor's note: "#{markdown_text(details)}"\n\n)
 
-    AI content feedback: #{assigns.content_type}
+    message = note <> """
     Options ticked: #{feedback_text}
+    AI content feedback: #{assigns.content_type}
     Record ID: #{record_id}
     #{markdown_text(monologue_details)}#{play_link}
     """

@@ -37,12 +37,10 @@ let Hooks = {}
 // Record a push that never reached the server.
 //
 // Deliberately NOT silent. Swallowing the rejection removes the noise but does
-// not fix anything — LiveView drops the push either way — and the two call
-// sites are not equal. `reset_feedback_success` only hides a "Thanks!" banner,
-// but `modal_close_request` is the ACTUAL close mechanism (the component sets
-// `show: false` server-side, in summary_modal_component.ex), so a dropped push
-// leaves the summary modal open for that reader. Break the counts down by
-// `pushed_event` in PostHog to tell the two apart.
+// not fix anything — LiveView drops the push either way. `modal_close_request`
+// is the ACTUAL close mechanism (the component sets `show: false` server-side,
+// in summary_modal_component.ex), so a dropped push leaves the summary modal
+// open for that reader. Break the counts down by `pushed_event` in PostHog.
 function reportDroppedPush(event, reason, err) {
   console.debug("safePushEventTo: dropped '" + event + "' (" + reason + ")", err || "")
 
@@ -278,7 +276,6 @@ Hooks.FeedbackForm = {
     // added another listener: one thumbs click fired once per render so far.
     this.handled = new WeakSet();
     this.setupFeedbackInteractions();
-    this.setupAutoHideSuccess();
   },
 
   updated() {
@@ -287,7 +284,6 @@ Hooks.FeedbackForm = {
     // button toggling it shut), so reopening starts from a blank form.
     if (this.el.style.display === 'none') this.resetFields();
     this.setupFeedbackInteractions();
-    this.setupAutoHideSuccess();
   },
 
   resetFields() {
@@ -296,9 +292,9 @@ Hooks.FeedbackForm = {
     this.syncFeedbackGate();
   },
 
-  // Send stays disabled until at least one option is ticked and the reader
-  // has written at least three words; submit_feedback enforces
-  // the same rules on the server. Re-run from updated() as well, because the
+  // Send stays disabled until at least one option is ticked, and, when "wrong"
+  // is ticked, the reader has written at least three words; submit_feedback
+  // enforces the same rules on the server. Re-run from updated() as well, because the
   // Send button sits outside the phx-update="ignore" fields and every
   // LiveView patch resets its disabled attribute to the server's value.
   syncFeedbackGate() {
@@ -309,9 +305,11 @@ Hooks.FeedbackForm = {
 
     if (details) details.style.display = ticked ? 'block' : 'none';
 
-    const hint = ticked === 0
-      ? 'Tick at least one option.'
-      : (words < 3 ? 'Please tell me a little more, in at least three words.' : '');
+    const wrong = this.el.querySelector('input[name="feedback[]"][value="wrong"]')?.checked;
+
+    let hint = '';
+    if (ticked === 0) hint = 'Tick at least one option.';
+    else if (wrong && words < 3) hint = "Please tell me how it's wrong, in at least three words.";
 
     const hintEl = this.el.querySelector('.feedback-hint');
     if (hintEl) hintEl.textContent = hint;
@@ -321,8 +319,7 @@ Hooks.FeedbackForm = {
   },
 
   // One listener per element: keyed by element, not event type, so a second
-  // call for the same element is ignored whatever its type. `handled` also
-  // records the "Thanks!" element once it has been tracked.
+  // call for the same element is ignored whatever its type.
   listenOnce(el, type, handler) {
     if (!el || this.handled.has(el)) return;
     this.handled.add(el);
@@ -340,8 +337,8 @@ Hooks.FeedbackForm = {
 
     // Capture the completed submission when the user clicks Send, using the
     // options checked at that moment. This does not wait for the server to
-    // confirm the feedback email, so a positive rating is recorded even when
-    // the email send fails. dont_like is handled above and never submits.
+    // confirm the feedback ticket, so a positive rating is recorded even when
+    // the ticket fails to file. dont_like is handled below and never submits.
     this.listenOnce(this.el.querySelector('form'), 'submit', () => {
       const options = Array.from(
         this.el.querySelectorAll('input[name="feedback[]"]:checked')
@@ -371,28 +368,6 @@ Hooks.FeedbackForm = {
       // Brief delay so PostHog's XHR has a chance to leave before nav cancels it
       setTimeout(() => { window.location.href = '/faq#Q8'; }, 150);
     });
-  },
-
-  setupAutoHideSuccess() {
-    // Look only inside this hook's modal: `handled` is per hook, and a play page
-    // also carries the search bar's modal, whose hook must not handle ours.
-    const thanksDiv = this.el.closest('.summary-modal-overlay')?.querySelector('.feedback-thanks');
-    if (thanksDiv && thanksDiv.textContent.trim() === 'Thanks!' && !this.handled.has(thanksDiv)) {
-      // The submission is captured in the form submit listener, so the "Thanks!"
-      // message only needs to schedule the auto-hide reset once.
-      this.handled.add(thanksDiv);
-
-      // Auto-hide after 3 seconds
-      setTimeout(() => {
-        // Reset the feedback success state
-        const parentModal = this.el.closest('.summary-modal-overlay');
-        if (parentModal) {
-          // Fires 3s after success on a setTimeout, by which point the socket
-          // may have dropped — guard so a dead socket fails silently.
-          safePushEventTo(this, "#" + parentModal.id, "reset_feedback_success", {});
-        }
-      }, 3000);
-    }
   },
 
   trackPostHogFeedback(feedbackOptions, stage) {
