@@ -81,9 +81,10 @@ defmodule MonoPhoenixV01.FeedbackTickets do
     end
   end
 
-  # One id for every ticket: PostHog processes a person for each ticket's
-  # distinct_id, so a fresh id per ticket would make a person each time.
-  # It must be unguessable. PostHog lets a viewer read and add to every
+  # One id for every ticket. The widget endpoint makes no person for it
+  # (checked 2026-12-01: no ai_feedback_ id has one), so the ticket's "View
+  # person" button 404s; the patron link in the body is the way to the
+  # patron's profile. The id must be unguessable. PostHog lets a viewer read and add to every
   # ticket whose distinct_id is on their own person, and anyone holding the
   # public project token can send an event that merges a known id into their
   # person. The tag also keeps this HMAC apart from the patron emails the
