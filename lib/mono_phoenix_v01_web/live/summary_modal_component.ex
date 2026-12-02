@@ -91,7 +91,18 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                     </div>
                     <div class="feedback-section">
                       <%= if @feedback_success do %>
-                        <div class="feedback-thanks">Thanks!</div>
+                        <%!-- Stays until the modal closes or shows other content. --%>
+                        <div class="feedback-thanks">
+                          <%= if @feedback_wrong do %>
+                            Thanks for letting us know, and just in case, check out
+                            <a href="/faq#Q1" target="_blank" rel="noopener">this FAQ response</a>,
+                            which may explain some of the differences you're seeing.
+                            (It's also possible that the "Note:" above applies, in which case
+                            I'll have a newer model try that again.)
+                          <% else %>
+                            Thanks!
+                          <% end %>
+                        </div>
                       <% else %>
                         <%!-- Show thumbs only if feedback not yet completed --%>
                         <%= unless @feedback_completed do %>
@@ -167,20 +178,25 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                             I just like to push buttons to see what they do
                           </label>
                         </div>
-                        <div class="feedback-details-field" data-for="wrong" style="display: none;">
+                        <%!-- Shown once any option is ticked. The FeedbackForm hook keeps
+                             Send disabled and the hint current until the form is complete;
+                             submit_feedback enforces the same rules on the server. --%>
+                        <div class="feedback-details-field" style="display: none;">
                           <textarea
-                            name="wrong_details"
-                            placeholder={"How, specifically, is it wrong?\nWhich publisher are you comparing to?"}
+                            name="details"
+                            placeholder={"Anything to add?\nIf it's an error, please say what's wrong, and which publisher you're comparing to."}
                             rows="2"
                             maxlength="250"
                           ></textarea>
                         </div>
+                        <p class="feedback-hint" aria-live="polite"></p>
                       </div>
                       <div class="feedback-form-buttons">
                         <button
                           type="submit"
                           class="feedback-send-btn"
                           disabled={@sending_feedback}
+                          data-sending={@sending_feedback}
                         >
                           <%= if @sending_feedback do %>
                             Sending...
@@ -196,7 +212,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
                 <%= if @validation_message do %>
                   <div class="feedback-validation-overlay">
                     <div class="feedback-validation-modal">
-                      <p><%= raw(@validation_message) %></p>
+                      <p><%= @validation_message %></p>
                       <button type="button" class="feedback-send-btn" phx-click="dismiss_validation" phx-target={@myself}>OK</button>
                     </div>
                   </div>
@@ -337,6 +353,17 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
           box-sizing: border-box;
         }
 
+        .feedback-hint {
+          margin: 0 0 8px;
+          font-size: 12px;
+          font-style: italic;
+          opacity: 0.75;
+        }
+
+        .feedback-hint:empty {
+          display: none;
+        }
+
         .feedback-validation-overlay {
           position: absolute;
           top: 0;
@@ -367,7 +394,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
           line-height: 1.4;
         }
 
-        .feedback-validation-modal a {
+        .feedback-thanks a {
           color: #4a6da7;
           text-decoration: underline;
         }
@@ -448,7 +475,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
           color: #ddd;
         }
 
-        body.dark-mode .feedback-validation-modal a {
+        body.dark-mode .feedback-thanks a {
           color: #7ab3e8;
         }
 
@@ -496,6 +523,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
+      feedback_wrong: false,
       validation_message: nil
     )}
   end
@@ -584,60 +612,135 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     {:noreply, socket}
   end
 
-  @impl true
-  def handle_event("reset_feedback_success", _params, socket) do
-    require Logger
-    Logger.info("Resetting feedback success - before: feedback_success=#{socket.assigns.feedback_success}, feedback_completed=#{socket.assigns.feedback_completed}")
-
-    # Only reset the "Thanks!" message, but explicitly keep feedback_completed true
-    # so the thumbs buttons don't reappear
-    socket = assign(socket,
-      feedback_success: false,
-      feedback_completed: socket.assigns.feedback_completed
-    )
-
-    Logger.info("After reset: feedback_success=#{socket.assigns.feedback_success}, feedback_completed=#{socket.assigns.feedback_completed}")
-    {:noreply, socket}
-  end
-
+  # A submit is only about something when the modal is showing generated
+  # content with its summaries row, and only once per showing. Anything else
+  # (a modal never opened, one still loading or showing an error, a repeat
+  # after the first ticket was filed or while it's being filed) comes from a
+  # stale or scripted push, not a reader looking at the form, so drop it
+  # without filing a ticket.
   @impl true
   def handle_event("submit_feedback", params, socket) do
-    feedback_items = Map.get(params, "feedback", [])
-    wrong_details = Map.get(params, "wrong_details", "")
-
-    # Validate required details fields (at least 3 words)
-    validation_error = cond do
-      "wrong" in feedback_items && word_count(wrong_details) < 3 ->
-        ~s(Please tell me how it's wrong if you want it fixed. See also<br>FAQ: <a href="https://www.shakespeare-monologues.org/faq#Q1" target="_blank">Why is the text of a monologue on this site a little different from the copy I have?</a>)
-
-      true ->
-        nil
-    end
-
-    if validation_error do
-      {:noreply, assign(socket, validation_message: validation_error)}
+    if accepting_feedback?(socket.assigns) do
+      validate_and_send_feedback(params, socket)
     else
-      socket = assign(socket, sending_feedback: true)
+      require Logger
 
-      case send_feedback_email(socket.assigns, feedback_items, wrong_details) do
-        {:ok, _result} ->
-          {:noreply, assign(socket, feedback_success: true, feedback_completed: true, show_feedback: false, sending_feedback: false)}
+      Logger.warning(
+        "Ignored submit_feedback with no content to give feedback on " <>
+          "(content_type=#{inspect(socket.assigns[:content_type])}, record_id=#{inspect(socket.assigns[:record_id])})"
+      )
 
-        {:error, reason} ->
-          require Logger
-          Logger.error("Failed to send feedback email: #{inspect(reason)}")
-          {:noreply, assign(socket,
-            sending_feedback: false,
-            validation_message: "Sorry, your feedback could not be sent. Please try again later."
-          )}
-      end
+      {:noreply, socket}
     end
   end
+
+  # The JS before 2026-12 pushed this 3s after "Thanks!" to hide it. A tab
+  # opened before the deploy can still send it, and an unknown event would
+  # crash the host LiveView. Delete after a deploy cycle or two.
+  @impl true
+  def handle_event("reset_feedback_success", _params, socket), do: {:noreply, socket}
 
   @impl true
   def handle_event("dismiss_validation", _params, socket) do
     {:noreply, assign(socket, validation_message: nil)}
   end
+
+  defp validate_and_send_feedback(params, socket) do
+    feedback_items = known_feedback_items(Map.get(params, "feedback"))
+
+    details =
+      case Map.get(params, "details") do
+        details when is_binary(details) -> details |> String.trim() |> String.slice(0, 250)
+        _ -> ""
+      end
+
+    if validation_error = feedback_error(feedback_items, details) do
+      {:noreply, assign(socket, validation_message: validation_error)}
+    else
+      # In a task, not this process: the component runs in its host
+      # LiveView's process, and the HTTP client's socket messages must not
+      # reach a host that has no handle_info for them. It also lets
+      # "Sending..." render while the request is out.
+      %{content_type: content_type, generation_params: generation_params, record_id: record_id} = socket.assigns
+
+      # user_id comes from the host (its session or current_scope), never the client.
+      context = %{
+        content_type: content_type,
+        generation_params: generation_params,
+        record_id: record_id,
+        user_id: socket.assigns[:user_id]
+      }
+
+      {:noreply,
+       socket
+       |> assign(sending_feedback: true, feedback_wrong: "wrong" in feedback_items)
+       |> start_async(:file_feedback, fn -> file_feedback_safely(context, feedback_items, details) end)}
+    end
+  end
+
+  # Opening other content resets sending_feedback while the task keeps
+  # running, so a late result belongs to content the modal no longer shows.
+  @impl true
+  def handle_async(:file_feedback, result, %{assigns: %{sending_feedback: false}} = socket) do
+    log_crash(result)
+    {:noreply, socket}
+  end
+
+  def handle_async(:file_feedback, {:ok, :ok}, socket) do
+    {:noreply, assign(socket, feedback_success: true, feedback_completed: true, show_feedback: false, sending_feedback: false)}
+  end
+
+  # FeedbackTickets has already logged an {:error, _} result.
+  def handle_async(:file_feedback, result, socket) do
+    log_crash(result)
+
+    {:noreply,
+     assign(socket,
+       sending_feedback: false,
+       validation_message: "Sorry, your feedback could not be sent. Please try again later."
+     )}
+  end
+
+  # Only the exception's name: its message or stacktrace can carry the
+  # function's arguments, which here include the note and the patron email.
+  # The task catches everything itself, because a task that crashes also
+  # logs its own report, arguments and all. crash_label/1 is the backstop.
+  defp file_feedback_safely(context, feedback_items, details) do
+    file_feedback_ticket(context, feedback_items, details)
+  rescue
+    error -> crashed(inspect(error.__struct__) <> crash_site(__STACKTRACE__))
+  catch
+    kind, _reason -> crashed(inspect(kind) <> crash_site(__STACKTRACE__))
+  end
+
+  # Logged here, in the task: LiveView drops a superseded task's result
+  # before handle_async/3 sees it, so a crash logged there could vanish.
+  defp crashed(label) do
+    require Logger
+    Logger.error("Filing feedback ticket crashed: #{label}")
+    {:error, {:crashed, label}}
+  end
+
+  # Where it crashed, never the frame's arguments.
+  defp crash_site([{mod, fun, arity_or_args, location} | _]) do
+    arity = if is_list(arity_or_args), do: length(arity_or_args), else: arity_or_args
+    " at #{inspect(mod)}.#{fun}/#{arity}:#{Keyword.get(location, :line, "?")}"
+  end
+
+  defp crash_site(_stacktrace), do: ""
+
+  # The backstop for a task that died without file_feedback_safely/3 catching
+  # it (it catches everything it can, so this should stay rare).
+  defp log_crash({:exit, reason}) do
+    require Logger
+    Logger.error("Filing feedback ticket crashed: #{crash_label(reason)}")
+  end
+
+  defp log_crash(_result), do: :ok
+
+  defp crash_label({exception, _stacktrace}) when is_exception(exception), do: inspect(exception.__struct__)
+  defp crash_label(reason) when is_atom(reason), do: inspect(reason)
+  defp crash_label(_reason), do: "exit"
 
   @impl true
   def update(%{action: "show_play_summary", play_title: play_title}, socket) do
@@ -649,6 +752,9 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       error: nil,
       generation_params: %{play_title: play_title},
       canceled: false,
+      # Cleared so feedback sent before the new content arrives can't be
+      # filed against the previous summary's record.
+      record_id: nil,
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
@@ -668,6 +774,9 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
       error: nil,
       generation_params: %{play_title: play_title, location: location},
       canceled: false,
+      # Cleared so feedback sent before the new content arrives can't be
+      # filed against the previous summary's record.
+      record_id: nil,
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
@@ -695,6 +804,9 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
         play_title: Map.get(assigns, :play_title)
       },
       canceled: false,
+      # Cleared so feedback sent before the new content arrives can't be
+      # filed against the previous summary's record.
+      record_id: nil,
       feedback_success: false,
       feedback_completed: false,
       sending_feedback: false,
@@ -771,10 +883,104 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     end
   end
 
+  # Shown only to staff in the ticket. The patron is a link to their PostHog
+  # profile by person UUID, so the email stays out of the ticket and of URLs.
+  # The email is the fallback when that lookup can't be made.
+  defp patron_lines(user_id) when is_integer(user_id) do
+    case patron_email(user_id) do
+      nil -> ""
+      email -> "\nPatron: #{patron_ref(email)} (user id #{user_id})\n"
+    end
+  end
+
+  defp patron_lines(_user_id), do: ""
+
+  # Optional detail: an unreachable accounts DB mustn't lose the ticket.
+  # DBConnection raises for most failures but exits when the pool itself is
+  # gone. Only the error's name is logged; its message could hold the email.
+  defp patron_email(user_id) do
+    case MonoPhoenixV01.Accounts.Repo.get(MonoPhoenixV01.Accounts.User, user_id) do
+      %{email: email} when is_binary(email) -> email
+      _ -> nil
+    end
+  rescue
+    error -> patron_lookup_failed(user_id, inspect(error.__struct__))
+  catch
+    :exit, _reason -> patron_lookup_failed(user_id, "exit")
+  end
+
+  defp patron_ref(email) do
+    case person_uuid(email) do
+      nil -> markdown_text(email)
+      uuid -> "[PostHog profile](https://us.posthog.com/project/55178/persons/#{uuid}#activeTab=profile)"
+    end
+  end
+
+  # As optional as the email: a failed lookup falls back to the email.
+  defp person_uuid(email) do
+    MonoPhoenixV01.FeedbackTickets.person_uuid(email)
+  rescue
+    error -> person_lookup_crashed(inspect(error.__struct__))
+  catch
+    kind, _reason -> person_lookup_crashed(inspect(kind))
+  end
+
+  defp person_lookup_crashed(label) do
+    require Logger
+    Logger.error("Feedback ticket: person lookup crashed: #{label}")
+    nil
+  end
+
+  defp patron_lookup_failed(user_id, label) do
+    require Logger
+    Logger.error("Feedback ticket: couldn't look up patron #{user_id}: #{label}")
+    nil
+  end
+
+  defp accepting_feedback?(assigns) do
+    assigns[:content_type] in ["Play Summary", "Scene Summary", "Paraphrasing"] and
+      not is_nil(assigns[:record_id]) and assigns[:loading] == false and is_nil(assigns[:error]) and
+      assigns[:feedback_completed] != true and assigns[:sending_feedback] != true
+  end
+
+  # The FeedbackForm hook applies the same rules in the browser. They're
+  # enforced here too because the ticket is filed from submit_feedback, so
+  # anything the server accepts reaches the support inbox. Only "wrong" needs
+  # a description: without one there's no way to tell whether it needs fixing.
+  defp feedback_error([], _details), do: "Please tick at least one option before sending."
+
+  defp feedback_error(feedback_items, details) do
+    if "wrong" in feedback_items and word_count(details) < 3 do
+      "Please tell me how it's wrong, in at least three words, so I can tell whether it needs fixing."
+    end
+  end
+
+  @feedback_options ~w(like_it dont_understand wrong dont_like why_talking button_pusher)
+
+  # Only the checkbox values the form renders count as a selection, so a
+  # crafted payload can't file a ticket with junk or no real option.
+  defp known_feedback_items(items) when is_list(items),
+    do: items |> Enum.filter(&(&1 in @feedback_options)) |> Enum.uniq()
+
+  defp known_feedback_items(_), do: []
+
   defp word_count(text) when is_binary(text) do
-    text |> String.trim() |> String.split(~r/\s+/, trim: true) |> length()
+    text |> String.trim() |> String.split(~r/[\s\x{FEFF}]+/u, trim: true) |> length()
   end
   defp word_count(_), do: 0
+
+  # Flattens visitor-supplied (or visitor-influenced) text onto one line and
+  # escapes markdown, so it can't add links, code blocks or fake sections.
+  # `&` too: an entity such as &#10; would otherwise render as a line break.
+  # Bidi controls and marks go too, so the note can't visually reorder itself. Bare
+  # URLs still autolink (PostHog's remark-gfm links them after escapes are
+  # resolved), but only as themselves, as in any support-widget message.
+  defp markdown_text(text) do
+    text
+    |> String.replace(~r/[\x{202A}-\x{202E}\x{2066}-\x{2069}\x{200B}\x{200E}\x{200F}\x{061C}]/u, "")
+    |> String.replace(~r/[\s\x{FEFF}]+/u, " ")
+    |> String.replace(~r/[\\`*_\[\](){}#<>~|!&]/, "\\\\\\0")
+  end
 
   defp fetch_play_id_by_title(play_title) do
     import Ecto.Query
@@ -784,21 +990,23 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     )
   end
 
-  defp send_feedback_email(assigns, feedback_items, wrong_details) do
+  # Files the feedback as a PostHog Conversations ticket. Everything Steven
+  # needs to act on it goes in the message; the traits are for filtering.
+  defp file_feedback_ticket(assigns, feedback_items, details) do
     require Logger
 
     # Build monologue details and play link based on content type
-    {monologue_details, play_id} = case assigns.content_type do
+    {monologue_details, play_id, context} = case assigns.content_type do
       "Play Summary" ->
         play_title = Map.get(assigns.generation_params, :play_title, "Unknown")
         id = fetch_play_id_by_title(play_title)
-        {"Play: #{play_title}", id}
+        {"Play: #{play_title}", id, %{play_title: play_title}}
 
       "Scene Summary" ->
         play_title = Map.get(assigns.generation_params, :play_title, "Unknown")
         location = Map.get(assigns.generation_params, :location, "Unknown")
         id = fetch_play_id_by_title(play_title)
-        {"Play: #{play_title}, Act/Scene: #{location}", id}
+        {"Play: #{play_title}, Act/Scene: #{location}", id, %{play_title: play_title, location: location}}
 
       "Paraphrasing" ->
         monologue_id = Map.get(assigns.generation_params, :monologue_id, "Unknown")
@@ -820,65 +1028,66 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
         Logger.info("Converted monologue_id: #{inspect(actual_monologue_id)}")
 
         # Fetch monologue details from database
-        details = if actual_monologue_id && actual_monologue_id != "Unknown" do
+        monologue = if actual_monologue_id && actual_monologue_id != "Unknown" do
           fetch_monologue_details(actual_monologue_id)
         else
           Logger.info("Monologue ID is invalid or 'Unknown', skipping database query")
           %{}
         end
 
-        Logger.info("Fetched details: #{inspect(details)}")
+        Logger.info("Fetched details: #{inspect(monologue)}")
 
-        location = Map.get(details, :location, "Unknown")
-        character = Map.get(details, :character, "Unknown")
-        first_line = Map.get(details, :firstline, "Unknown")
-        id = Map.get(details, :play_id)
+        location = Map.get(monologue, :location, "Unknown")
+        character = Map.get(monologue, :character, "Unknown")
+        first_line = Map.get(monologue, :firstline, "Unknown")
+        id = Map.get(monologue, :play_id)
 
         Logger.info("Final values - Character: #{character}, Location: #{location}, First Line: #{first_line}")
 
-        {"Character: #{character}, Location: #{location}, First Line: \"#{first_line}\"", id}
+        {"Character: #{character}, Location: #{location}, First Line: \"#{first_line}\"", id,
+         %{monologue_id: actual_monologue_id, character: character, location: location, first_line: first_line}}
 
       _ ->
-        {"Unknown content type", nil}
+        {"Unknown content type", nil, %{}}
     end
 
-    play_link = if play_id do
-      "\n    View page: https://shakespeare-monologues.org/play/#{play_id}"
-    else
-      ""
-    end
+    play_url = if play_id, do: "https://shakespeare-monologues.org/play/#{play_id}"
+    play_link = if play_url, do: "\nView page: #{play_url}", else: ""
 
     record_id = assigns.record_id
-    delete_cmd = if record_id do
-      "\n    To delete and regenerate:\n    Ecto.Adapters.SQL.query!(MonoPhoenixV01.Repo, \"DELETE FROM summaries WHERE id = $1\", [#{record_id}])"
-    else
-      ""
-    end
 
     feedback_text = Enum.join(feedback_items, ", ")
 
-    email_body = """
-    Feedback received for AI-generated content on Shakespeare Monologues site.
+    # The visitor's note leads, or the ticked options when there's no note,
+    # so the ticket list previews the most useful line.
+    # PostHog renders ticket messages as markdown with links on, so
+    # visitor-influenced text goes through markdown_text/1.
+    note = if details == "", do: "", else: ~s(Visitor's note: "#{markdown_text(details)}"\n\n)
 
-    Content Type: #{assigns.content_type}
-    Record ID: #{record_id || "N/A"}
-    #{monologue_details}#{play_link}
+    message =
+      note <>
+        """
+        Options ticked: #{feedback_text}
+        AI content feedback: #{assigns.content_type}
+        Record ID: #{record_id}
+        #{markdown_text(monologue_details)}#{play_link}
+        """ <> patron_lines(assigns[:user_id])
 
-    Feedback Options Selected: #{feedback_text}
+    traits =
+      context
+      |> Map.merge(%{
+        # Shown as the ticket's requester, so these stand out from real chats.
+        name: "AI feedback: #{assigns.content_type}",
+        feedback_source: "ai_content_feedback",
+        content_type: assigns.content_type,
+        record_id: record_id,
+        feedback_options: feedback_text,
+        play_url: play_url
+      })
+      |> Map.reject(fn {_key, value} -> is_nil(value) end)
+      |> Map.new(fn {key, value} -> {key, to_string(value)} end)
 
-    #{if wrong_details != "", do: "Additional Details: #{wrong_details}", else: ""}#{delete_cmd}
-
-    ---
-    This feedback was submitted via the shakespeare-monologues.org feedback form.
-    """
-
-    email_struct = Swoosh.Email.new()
-    |> Swoosh.Email.to("shakesmonos@shults.org")
-    |> Swoosh.Email.from({"ShakesMonos AI Feedback", "shakesmonos@shults.org"})
-    |> Swoosh.Email.subject("AI Content Feedback: #{assigns.content_type}")
-    |> Swoosh.Email.text_body(email_body)
-
-    MonoPhoenixV01.Mailer.deliver(email_struct)
+    MonoPhoenixV01.FeedbackTickets.create(message, traits)
   end
 
 

@@ -298,7 +298,7 @@ defmodule MonoPhoenixV01Web.SearchBarLive do
     ~H"""
       <%= render_search_form(assigns) %> <%!-- added --%>
       <%= render_search_bar(assigns) %>
-      <.live_component module={MonoPhoenixV01Web.SummaryModalComponent} id="search-summary-modal" />
+      <.live_component module={MonoPhoenixV01Web.SummaryModalComponent} id="search-summary-modal" user_id={@user_id} />
     """
   end
 
