@@ -449,22 +449,91 @@ defmodule MonoPhoenixV01Web.SummaryModalComponentTest do
       refute message =~ "Patron"
     end
 
-    test "names a logged-in patron by email, from the host's user id" do
+    defp patron_fixture do
       pid = Ecto.Adapters.SQL.Sandbox.start_owner!(MonoPhoenixV01.Accounts.Repo, shared: false)
       on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
-      user = MonoPhoenixV01.AccountsFixtures.unconfirmed_user_fixture()
+      MonoPhoenixV01.AccountsFixtures.unconfirmed_user_fixture()
+    end
+
+    # Tests in one module run one at a time, and no other module reads this
+    # variable, so setting it here doesn't race.
+    defp with_personal_key do
+      previous = System.get_env("POSTHOG_PERSONAL_API_KEY")
+      System.put_env("POSTHOG_PERSONAL_API_KEY", "phx_test_key")
+
+      on_exit(fn ->
+        if previous,
+          do: System.put_env("POSTHOG_PERSONAL_API_KEY", previous),
+          else: System.delete_env("POSTHOG_PERSONAL_API_KEY")
+      end)
+    end
+
+    test "names a logged-in patron by email when there's no key for the profile lookup" do
+      user = patron_fixture()
 
       submit(@complete, shown_modal(%{user_id: user.id}))
 
       %{"message" => message} = assert_ticket_filed()
-      email = user.email
 
-      # The whole tail, so the blank-line layout is pinned. The mock's persons
-      # lookup finds nobody, so there's no person link.
+      # The whole tail, so the blank-line layout is pinned.
       assert String.ends_with?(
                message,
-               "Record ID: 842\nPlay: Henry IV ii\n\nPatron: #{email} (user id #{user.id})\n"
+               "Record ID: 842\nPlay: Henry IV ii\n\nPatron: #{user.email} (user id #{user.id})\n"
              )
+    end
+
+    test "links a logged-in patron's PostHog profile instead of showing the email" do
+      user = patron_fixture()
+      with_personal_key()
+      test = self()
+      uuid = "0190a7b2-1c3d-7e4f-8a9b-0c1d2e3f4a5b"
+
+      Tesla.Mock.mock(fn
+        %{method: :get} = env ->
+          send(test, {:person_lookup, env})
+          %Tesla.Env{status: 200, body: %{"results" => [%{"uuid" => uuid}]}}
+
+        env ->
+          send(test, {:ticket_request, env})
+          %Tesla.Env{status: 200, body: %{}}
+      end)
+
+      submit(@complete, shown_modal(%{user_id: user.id}))
+
+      %{"message" => message} = assert_ticket_filed()
+      assert_received {:person_lookup, %{query: query}}
+      assert query[:distinct_id] == user.email
+
+      assert String.ends_with?(
+               message,
+               "\n\nPatron: [PostHog profile](https://us.posthog.com/project/55178/persons/#{uuid}#activeTab=profile) (user id #{user.id})\n"
+             )
+
+      refute message =~ user.email
+    end
+
+    test "falls back to the email when the profile lookup crashes" do
+      user = patron_fixture()
+      with_personal_key()
+      test = self()
+
+      Tesla.Mock.mock(fn
+        %{method: :get} ->
+          raise "boom"
+
+        env ->
+          send(test, {:ticket_request, env})
+          %Tesla.Env{status: 200, body: %{}}
+      end)
+
+      {message, log} =
+        with_log(fn ->
+          submit(@complete, shown_modal(%{user_id: user.id}))
+          assert_ticket_filed()["message"]
+        end)
+
+      assert message =~ "Patron: #{user.email} (user id #{user.id})"
+      assert log =~ "person lookup crashed: RuntimeError"
     end
 
     test "remembers that \"wrong\" was ticked, for the thanks" do

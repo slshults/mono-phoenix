@@ -883,15 +883,13 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     end
   end
 
-  # Shown only to staff in the ticket. The person link uses the PostHog
-  # person UUID rather than the email, so the email stays out of URLs.
+  # Shown only to staff in the ticket. The patron is a link to their PostHog
+  # profile by person UUID, so the email stays out of the ticket and of URLs.
+  # The email is the fallback when that lookup can't be made.
   defp patron_lines(user_id) when is_integer(user_id) do
     case patron_email(user_id) do
-      nil ->
-        ""
-
-      email ->
-        "\nPatron: #{markdown_text(email)} (user id #{user_id})\n" <> person_link(email)
+      nil -> ""
+      email -> "\nPatron: #{patron_ref(email)} (user id #{user_id})\n"
     end
   end
 
@@ -911,12 +909,16 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
     :exit, _reason -> patron_lookup_failed(user_id, "exit")
   end
 
-  # As optional as the email: a failed lookup leaves the link out.
-  defp person_link(email) do
-    case MonoPhoenixV01.FeedbackTickets.person_uuid(email) do
-      nil -> ""
-      uuid -> "PostHog person: https://us.posthog.com/project/55178/persons/#{uuid}#activeTab=profile\n"
+  defp patron_ref(email) do
+    case person_uuid(email) do
+      nil -> markdown_text(email)
+      uuid -> "[PostHog profile](https://us.posthog.com/project/55178/persons/#{uuid}#activeTab=profile)"
     end
+  end
+
+  # As optional as the email: a failed lookup falls back to the email.
+  defp person_uuid(email) do
+    MonoPhoenixV01.FeedbackTickets.person_uuid(email)
   rescue
     error -> person_lookup_crashed(inspect(error.__struct__))
   catch
@@ -926,7 +928,7 @@ defmodule MonoPhoenixV01Web.SummaryModalComponent do
   defp person_lookup_crashed(label) do
     require Logger
     Logger.error("Feedback ticket: person lookup crashed: #{label}")
-    ""
+    nil
   end
 
   defp patron_lookup_failed(user_id, label) do
